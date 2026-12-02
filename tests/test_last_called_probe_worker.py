@@ -41,12 +41,20 @@ async def _wait_for(condition, timeout=3.0):
             await asyncio.sleep(0.01)
 
 
-async def _settle(account, history, quiet=0.4):
-    """Wait until the worker has stopped making history requests."""
+async def _settle(account, history, quiet=0.4, timeout=5.0):
+    """Wait until the worker has stopped making history requests.
+
+    Every delay in the worker is patched to zero in these tests, so a request
+    it was going to make happens within milliseconds. A quiet period with the
+    probe event clear means it has gone back to waiting.
+    """
     seen = -1
-    while seen != history.await_count or account["last_called_probe_event"].is_set():
-        seen = history.await_count
-        await asyncio.sleep(quiet)
+    async with asyncio.timeout(timeout):
+        while (
+            seen != history.await_count or account["last_called_probe_event"].is_set()
+        ):
+            seen = history.await_count
+            await asyncio.sleep(quiet)
 
 
 @pytest.fixture
@@ -84,6 +92,8 @@ async def probe(hass):
         patch.object(alexa_media, "LAST_CALLED_DEBOUNCE_S", 0.0),
         patch.object(alexa_media, "LAST_CALLED_RETRY_DELAY_S", 0.0),
         patch.object(alexa_media, "LAST_CALLED_SUCCESS_PACE_S", 0.0),
+        # The worker adds random jitter to its debounce and pacing waits.
+        patch.object(alexa_media.random, "uniform", return_value=0.0),
         patch.object(alexa_media.AlexaAPI, "get_customer_history_records", history),
         patch.object(alexa_media.AlexaAPI, "get_last_device_serial", last_device),
         patch.object(alexa_media, "_store_and_dispatch_last_called", stored),
