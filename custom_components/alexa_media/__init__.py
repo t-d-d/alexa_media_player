@@ -2187,7 +2187,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                 account_live["last_called_probe_event"].wait(),
                                 timeout=delay,
                             )
-                            account_live["last_called_probe_event"].clear()
+                            # Leave the event set: the loop restarts, sees it at
+                            # once and debounces again. Clearing it here would
+                            # leave nothing to wake the worker for this push.
                             preempted = True
                             break
                         except asyncio.TimeoutError:

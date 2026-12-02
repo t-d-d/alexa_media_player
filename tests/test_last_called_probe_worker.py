@@ -214,3 +214,34 @@ async def test_manual_refresh_skips_retries_for_a_superseded_hint(probe):
     assert last_device.await_count == 1
     assert stored.call_args.args[2] == newest
     assert account["last_called_activity_queue"] == []
+
+
+async def test_push_during_the_pacing_wait_is_still_probed(probe):
+    """A push that arrives while the worker waits out its pacing gets a probe.
+
+    After a successful probe the worker spaces out its next history request.
+    A push that woke it is waiting there when another push arrives. Both hints
+    must still be probed once the pacing wait is over.
+    """
+    account, history, _last_device, stored = probe
+    history.return_value = [
+        _record(SONOS, 1_300_500, "alexa check the washing"),
+        _record(ECHO, 1_000_500, "lights on"),
+    ]
+
+    with patch.object(alexa_media, "LAST_CALLED_SUCCESS_PACE_S", 0.3):
+        _push(account, ECHO, 1_000_000)
+        await _wait_for(lambda: stored.call_count == 1)
+        assert history.await_count == 1
+
+        # This push wakes the worker, which then sits in the pacing wait.
+        _push(account, ECHO, 1_200_000)
+        await asyncio.sleep(0.1)
+        # This one arrives during that wait.
+        _push(account, SONOS, 1_300_000)
+
+        await _wait_for(lambda: stored.call_count == 2)
+        await _settle(account, history)
+
+    assert history.await_count == 2
+    assert stored.call_args.args[2]["serialNumber"] == SONOS
