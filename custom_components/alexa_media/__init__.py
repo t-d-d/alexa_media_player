@@ -243,26 +243,69 @@ def _remove_last_called_activity_entries_unless_renewed(
     return removed
 
 
+def _settle_resolved_last_called_activity(
+    account: dict,
+    queue_snapshot: list[dict],
+    resolved_keys: set[tuple[str, str | None]],
+    resolved_ts: int,
+) -> bool:
+    """Remove resolved queue entries and report pushes newer than the snapshot.
+
+    The snapshot predates the history request. A push that arrived since then,
+    for the resolved device or for another one, is a new hint that the history
+    answer did not cover. A resolved entry that was pushed again is cut back to
+    that newer push and kept, and the caller is told to probe once more. Entries
+    that were already in the snapshot and were not resolved stay as they are and
+    do not ask for another probe.
+
+    A later push for the resolved device is still part of the resolved burst
+    when the record at resolved_ts would have matched it, which is the same
+    tolerance _select_last_called_payload_from_records applies. Such a push is
+    removed with the entry: probing again would only find the same record.
+    """
+    snapshot_pushes = {
+        (item.get("serial"), item.get("customer_id")): item.get("pushes")
+        for item in queue_snapshot or []
+    }
+    arrived = False
+    kept: list[dict] = []
+    for item in account.get("last_called_activity_queue") or []:
+        key = (item.get("serial"), item.get("customer_id"))
+        if key not in snapshot_pushes:
+            arrived = True
+            kept.append(item)
+            continue
+        if item.get("pushes") != snapshot_pushes[key]:
+            if key in resolved_keys:
+                newest_push = int(item.get("latest_activity_ts") or 0)
+                if (
+                    newest_push
+                    and newest_push <= resolved_ts + LAST_CALLED_STALE_FUDGE_MS
+                ):
+                    continue
+            arrived = True
+            if key in resolved_keys:
+                # The resolved burst is over; only the newer push is still open.
+                item = {
+                    **item,
+                    "activity_ts": int(item.get("latest_activity_ts") or 0),
+                    "pushes": max(
+                        1,
+                        int(item.get("pushes") or 1) - int(snapshot_pushes[key] or 0),
+                    ),
+                }
+            kept.append(item)
+            continue
+        if key not in resolved_keys:
+            kept.append(item)
+    account["last_called_activity_queue"] = kept
+    return arrived
+
+
 def _snapshot_last_called_activity_queue(account: dict) -> list[dict]:
     """Return a shallow snapshot of queued activity entries."""
     queue = account.get("last_called_activity_queue") or []
     return [dict(item) for item in queue if isinstance(item, dict)]
-
-
-def _remove_last_called_activity_queue_entries(
-    account: dict, resolved_keys: set[tuple[str, str | None]]
-) -> None:
-    """Remove resolved queue entries by (serial, customer_id)."""
-    queue = account.get("last_called_activity_queue") or []
-    account["last_called_activity_queue"] = [
-        item
-        for item in queue
-        if (
-            item.get("serial"),
-            item.get("customer_id"),
-        )
-        not in resolved_keys
-    ]
 
 
 def _valid_utterance_type(record: dict) -> bool:
@@ -2547,11 +2590,18 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         account_live["last_called_last_pushed_activity"][
                             payload["serialNumber"]
                         ] = payload["timestamp"]
-                        _remove_last_called_activity_queue_entries(
-                            account_live, resolved_keys
+                        arrived_since_snapshot = _settle_resolved_last_called_activity(
+                            account_live,
+                            queue_snapshot,
+                            resolved_keys,
+                            int(payload["timestamp"]),
                         )
                         account_live["last_called_probe_trigger_ts"] = 0
                         account_live["last_called_probe_event"].clear()
+                        # A push that landed during the history request or the
+                        # update above has not been probed yet.
+                        if arrived_since_snapshot:
+                            account_live["last_called_probe_event"].set()
                         break
             except asyncio.CancelledError:
                 raise

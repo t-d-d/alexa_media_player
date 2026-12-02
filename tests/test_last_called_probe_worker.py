@@ -15,6 +15,7 @@ from custom_components.alexa_media.const import DATA_ALEXAMEDIA
 
 EMAIL = "user@example.com"
 ECHO = "ECHO_A"
+ECHO_B = "ECHO_B"
 SONOS = "SONOS"
 CUSTOMER = "CUSTOMER"
 PUSH = "PUSH_VOLUME_CHANGE"
@@ -67,7 +68,13 @@ async def probe(hass):
     login.status = {"login_successful": True}
 
     account = {
-        "entities": {"media_player": {ECHO: MagicMock(), SONOS: MagicMock()}},
+        "entities": {
+            "media_player": {
+                ECHO: MagicMock(),
+                ECHO_B: MagicMock(),
+                SONOS: MagicMock(),
+            }
+        },
         "devices": {"media_player": {}},
         "http2": None,
     }
@@ -213,4 +220,126 @@ async def test_manual_refresh_skips_retries_for_a_superseded_hint(probe):
     assert history.await_count == 1
     assert last_device.await_count == 1
     assert stored.call_args.args[2] == newest
+    assert account["last_called_activity_queue"] == []
+
+
+async def test_resolved_device_pushed_again_during_request_is_probed_again(probe):
+    """A push for the device being resolved must not vanish with its entry.
+
+    The first request resolves the Echo's earlier utterance. The Echo is pushed
+    again while that request is in flight, so the worker must probe once more
+    and report the later utterance too.
+    """
+    account, history, _last_device, stored = probe
+
+    async def first_then_second(*_args, **_kwargs):
+        if history.await_count == 1:
+            _push(account, ECHO, 1_120_000)
+            return [_record(ECHO, 1_000_500, "lights on")]
+        return [
+            _record(ECHO, 1_120_500, "what time is it"),
+            _record(ECHO, 1_000_500, "lights on"),
+        ]
+
+    history.side_effect = first_then_second
+
+    _push(account, ECHO, 1_000_000)
+    await _wait_for(lambda: stored.call_count == 2)
+    await _settle(account, history)
+
+    assert history.await_count == 2
+    assert [call.args[2]["timestamp"] for call in stored.call_args_list] == [
+        1_000_500,
+        1_120_500,
+    ]
+    assert account["last_called_activity_queue"] == []
+
+
+async def test_other_device_pushed_during_request_is_probed(probe):
+    """A hint for another device that lands mid-request still gets its probe."""
+    account, history, _last_device, stored = probe
+
+    async def first_then_second(*_args, **_kwargs):
+        if history.await_count == 1:
+            _push(account, ECHO_B, 1_010_000)
+            return [_record(ECHO, 1_000_500, "lights on")]
+        return [
+            _record(ECHO_B, 1_010_500, "what time is it"),
+            _record(ECHO, 1_000_500, "lights on"),
+        ]
+
+    history.side_effect = first_then_second
+
+    _push(account, ECHO, 1_000_000)
+    await _wait_for(lambda: stored.call_count == 2)
+    await _settle(account, history)
+
+    assert history.await_count == 2
+    assert [call.args[2]["serialNumber"] for call in stored.call_args_list] == [
+        ECHO,
+        ECHO_B,
+    ]
+    assert account["last_called_activity_queue"] == []
+
+
+async def test_unresolved_hint_from_the_snapshot_does_not_cause_another_probe(probe):
+    """Two Echos hear one request and only one gets the record.
+
+    The losing Echo's hint was already in the snapshot, so resolving the other
+    one must not cost a further history request.
+    """
+    account, history, _last_device, stored = probe
+    history.return_value = [_record(ECHO, 1_000_500, "lights on")]
+    alexa_media._queue_last_called_activity(
+        account,
+        device_serial=ECHO_B,
+        customer_id=CUSTOMER,
+        activity_ts=1_000_100,
+        command=PUSH,
+    )
+
+    _push(account, ECHO, 1_000_000)
+    await _wait_for(lambda: stored.call_count == 1)
+    await _settle(account, history)
+
+    assert history.await_count == 1
+    assert stored.call_args.args[2]["serialNumber"] == ECHO
+    assert [item["serial"] for item in account["last_called_activity_queue"]] == [
+        ECHO_B
+    ]
+
+
+async def test_resolved_hint_with_no_later_push_makes_one_request(probe):
+    """The ordinary case: one hint, one record, one history request."""
+    account, history, _last_device, stored = probe
+    history.return_value = [_record(ECHO, 1_000_500, "lights on")]
+
+    _push(account, ECHO, 1_000_000)
+    await _wait_for(lambda: stored.call_count == 1)
+    await _settle(account, history)
+
+    assert history.await_count == 1
+    assert account["last_called_activity_queue"] == []
+
+
+async def test_trailing_push_of_the_resolved_burst_is_not_probed_again(probe):
+    """A push the resolved record already covers costs no further request.
+
+    The Echo pushes again a few seconds into the same exchange, while the
+    history request is in flight. The record that resolves the hint covers that
+    push as well, so the worker must stop after one request.
+    """
+    account, history, _last_device, stored = probe
+
+    async def push_then_answer(*_args, **_kwargs):
+        _push(account, ECHO, 1_004_000)
+        return [_record(ECHO, 1_000_500, "lights on")]
+
+    history.side_effect = push_then_answer
+
+    _push(account, ECHO, 1_000_000)
+    await _wait_for(lambda: stored.call_count == 1)
+    await _settle(account, history)
+
+    assert history.await_count == 1
     assert account["last_called_activity_queue"] == []
