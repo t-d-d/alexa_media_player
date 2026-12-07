@@ -329,3 +329,12 @@ def test_no_two_owed_times_from_one_hint_burst_sit_inside_the_merge_window(sigs,
     for t, curve in sorted(sigs):
         plan = add_signal(plan, t, curve, merge)
     assert all(b - a > merge for a, b in zip(plan.due, plan.due[1:]))
+
+
+@given(st.integers(0, 100_000), st.integers(1, 5_000), merges)
+def test_a_hint_during_a_read_is_not_merged_into_that_read(sent, later, merge):
+    """The read in progress was sent before the hint, so it cannot serve it."""
+    plan = begin_read(add_signal(Plan(), sent, (0,)), sent)
+    plan = add_signal(plan, sent + later, (0,), merge)
+    plan = read_succeeded(plan)
+    assert next_read(plan, 0) is not None

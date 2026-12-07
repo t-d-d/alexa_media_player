@@ -29,10 +29,14 @@ def add_hint(plan: Plan, now: int, offsets: tuple[int, ...], merge: int = 0) -> 
     planned serves both. An Echo sends its equalizer and volume pushes a few
     milliseconds apart, and two devices that hear one request push within a
     second. Without merging, each such hint costs reads of its own.
+
+    A time is never merged into one that the read in progress is already
+    serving: that read was sent before this hint arrived.
     """
     due = list(plan.due)
+    serving = plan.in_flight if plan.in_flight is not None else -1
     for time in sorted(now + offset for offset in offsets):
-        if not any(abs(time - owed) <= merge for owed in due):
+        if not any(owed > serving and abs(time - owed) <= merge for owed in due):
             due.append(time)
     return replace(plan, due=tuple(sorted(set(due))))
 
