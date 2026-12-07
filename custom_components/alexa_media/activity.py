@@ -22,13 +22,38 @@ from .const import (
     LAST_CALLED_LOOKBACK_MS,
     LAST_CALLED_RETRY_DELAY_S,
     LAST_CALLED_RETRY_LIMIT,
-    LAST_CALLED_SUCCESS_PACE_S,
+    LAST_CALLED_SUCCESS_PACE_S,  # noqa: F401  (tests patch it)
+)
+from .activity_plan import (
+    Plan,
+    add_hint,
+    begin_read,
+    next_read,
+    read_failed,
+    read_succeeded,
 )
 from .helpers import report_relogin_required
 
 _LOGGER = logging.getLogger(__name__)
 _HISTORY_REQUEST_TIMEOUT = 10.0
 _MISSING = object()
+# A late read, as a multiple of the retry delay after the first read. Measured
+# on one household, a record became readable up to 10.4 s after its push, so the
+# third read at 11.5 s has little margin.
+_LATE_READ_FACTOR = 4
+
+
+def read_offsets_ms() -> tuple[int, ...]:
+    """Read times after a hint: 3.5, 7.5, 11.5 and 19.5 s with the defaults."""
+    steps = [*range(LAST_CALLED_RETRY_LIMIT + 1), _LATE_READ_FACTOR]
+    return tuple(
+        int((LAST_CALLED_DEBOUNCE_S + step * LAST_CALLED_RETRY_DELAY_S) * 1000)
+        for step in steps
+    )
+
+
+def _now_ms() -> int:
+    return int(time.monotonic() * 1000)
 
 
 def _same_push_settings(previous: tuple, current: tuple) -> bool:
@@ -116,7 +141,11 @@ async def history_request(hass, account, login) -> AsyncIterator[bool]:
 
 
 class ActivityWorker:
-    """Coalesce account hints and probe one RVH page per attempt."""
+    """Turn account hints into a plan of history reads and work through it.
+
+    Every hint adds its read times to one plan. Hints that overlap share
+    reads. A read publishes whatever is new and never ends the plan early.
+    """
 
     def __init__(self, hass, account, login, publish):
         self.hass = hass
@@ -124,12 +153,14 @@ class ActivityWorker:
         self.login = login
         self.publish = publish
         self.pending: int | None = None
+        self.plan = Plan()
+        self.wake = asyncio.Event()
+        self.failures = 0
         self.newest = 0
         self.hint_count = 0
         self.email = hide_email(login.email)
         self.stopped = False
         self.task: asyncio.Task | None = None
-        self.next_probe = 0.0
         self.volumes: dict[str, tuple[tuple, int]] = {}
         self.equalizers: dict[str, tuple[tuple, int]] = {}
         _LOGGER.debug("%s: Created account activity worker", self.email)
@@ -198,6 +229,8 @@ class ActivityWorker:
             self.pending,
             self.newest,
         )
+        self.plan = add_hint(self.plan, _now_ms(), read_offsets_ms())
+        self.wake.set()
         if self.task is None or self.task.done():
             _LOGGER.debug("%s: Scheduling activity worker", self.email)
             self.task = self.hass.async_create_background_task(
@@ -205,33 +238,57 @@ class ActivityWorker:
             )
 
     async def run(self) -> None:
-        """Drain snapshots without consuming hints received during an attempt."""
+        """Send each read the plan asks for, until nothing is owed."""
         _LOGGER.debug("%s: Activity worker started", self.email)
+        gap = int(LAST_CALLED_RETRY_DELAY_S * 1000)
         try:
-            while self.pending is not None:
-                await asyncio.sleep(LAST_CALLED_DEBOUNCE_S)
-                await asyncio.sleep(max(0, self.next_probe - time.monotonic()))
-                earliest, self.pending = self.pending, None
+            while (due := next_read(self.plan, gap)) is not None:
+                self.wake.clear()
+                delay = (due - _now_ms()) / 1000
+                if delay > 0:
+                    # A new hint can ask for an earlier read than the one awaited.
+                    try:
+                        async with timeout(delay):
+                            await self.wake.wait()
+                        continue
+                    except TimeoutError:
+                        pass
+                start = max(0, self.pending - LAST_CALLED_LOOKBACK_MS)
                 count, self.hint_count = self.hint_count, 0
-                self.newest = 0
+                self.plan = begin_read(self.plan, _now_ms())
                 try:
-                    outcome = await self.probe(
-                        max(0, earliest - LAST_CALLED_LOOKBACK_MS)
-                    )
+                    outcome = await self.read(start)
                 except Exception as error:
                     _LOGGER.debug(
-                        "%s: Unexpected activity probe error (%s)",
+                        "%s: Unexpected activity read error (%s)",
                         self.email,
                         type(error).__name__,
                     )
                     outcome = "exception"
+                if outcome in ("published", "nothing new"):
+                    self.failures = 0
+                    self.plan = read_succeeded(self.plan)
+                elif outcome == "read failed":
+                    self.failures += 1
+                    cooldown = self.account.get("activity_backoff_until", 0)
+                    backoff = max(0, int((cooldown - time.monotonic()) * 1000))
+                    self.plan = read_failed(self.plan, _now_ms(), backoff)
+                    if self.failures > LAST_CALLED_RETRY_LIMIT:
+                        outcome = "retry budget exhausted"
+                if outcome not in ("published", "nothing new", "read failed"):
+                    # No session, no login, or too many failures: drop what is owed.
+                    self.plan = replace_plan_keep_gap(self.plan)
+                    self.failures = 0
                 _LOGGER.debug(
-                    "%s: Activity retired %d hints (%s), preserved %d pending",
+                    "%s: Activity read after %d hints (%s), %d reads still owed",
                     self.email,
                     count,
                     outcome,
-                    self.hint_count,
+                    len(self.plan.due),
                 )
+                if not self.plan.due:
+                    self.pending = None
+                    self.newest = 0
             _LOGGER.debug("%s: Activity worker idle", self.email)
         except asyncio.CancelledError:
             _LOGGER.debug("%s: Activity worker cancelled", self.email)
@@ -239,58 +296,46 @@ class ActivityWorker:
         finally:
             _LOGGER.debug("%s: Activity worker stopped", self.email)
 
-    async def probe(self, start: int) -> str:
-        """Retry a burst within a fixed budget, including throttled attempts."""
-        for attempt in range(LAST_CALLED_RETRY_LIMIT + 1):
-            if attempt:
-                await asyncio.sleep(LAST_CALLED_RETRY_DELAY_S)
-            while True:
-                delay = self.account.get("activity_backoff_until", 0) - time.monotonic()
-                if delay > 0:
-                    _LOGGER.debug("%s: Activity cooldown %.1fs", self.email, delay)
-                    await asyncio.sleep(delay)
-                try:
-                    async with history_request(
-                        self.hass, self.account, self.login
-                    ) as allowed:
-                        if allowed:
-                            _LOGGER.debug(
-                                "%s: Activity probe %d/%d: start_ms=%d "
-                                "end=AlexaPy default (now + 24h) max_records=%d",
-                                self.email,
-                                attempt + 1,
-                                LAST_CALLED_RETRY_LIMIT + 1,
-                                start,
-                                LAST_CALLED_ITEMS,
-                            )
-                            records = await AlexaAPI.get_customer_history_records(
-                                self.login,
-                                start_time=start,
-                                max_record_size=LAST_CALLED_ITEMS,
-                            )
-                            break
-                        if (
-                            self.account.get("activity_backoff_until", 0)
-                            <= time.monotonic()
-                        ):
-                            return "session unavailable"
-                except (AlexapyTooManyRequestsError, AlexapyConnectionError) as error:
-                    _LOGGER.debug(
-                        "%s: Activity history read failed (%s)",
-                        self.email,
-                        type(error).__name__,
-                    )
-                    records = None
-                    break
-                except AlexapyLoginError:
-                    return "authentication required"
-
+    async def read(self, start: int) -> str:
+        """Make one history read and publish what is new."""
+        try:
+            async with history_request(self.hass, self.account, self.login) as allowed:
+                if not allowed:
+                    if self.account.get("activity_backoff_until", 0) > time.monotonic():
+                        return "read failed"
+                    return "session unavailable"
+                _LOGGER.debug(
+                    "%s: Activity read: start_ms=%d "
+                    "end=AlexaPy default (now + 24h) max_records=%d",
+                    self.email,
+                    start,
+                    LAST_CALLED_ITEMS,
+                )
+                records = await AlexaAPI.get_customer_history_records(
+                    self.login,
+                    start_time=start,
+                    max_record_size=LAST_CALLED_ITEMS,
+                )
+        except (AlexapyTooManyRequestsError, AlexapyConnectionError) as error:
             _LOGGER.debug(
-                "%s: Activity probe returned %s normalized records",
+                "%s: Activity history read failed (%s)",
                 self.email,
-                len(records) if isinstance(records, list) else "unavailable",
+                type(error).__name__,
             )
-            if isinstance(records, list) and await self.publish(records, start):
-                self.next_probe = time.monotonic() + LAST_CALLED_SUCCESS_PACE_S
-                return "published"
-        return "retry budget exhausted"
+            return "read failed"
+        except AlexapyLoginError:
+            return "authentication required"
+
+        _LOGGER.debug(
+            "%s: Activity read returned %s normalized records",
+            self.email,
+            len(records) if isinstance(records, list) else "unavailable",
+        )
+        if not isinstance(records, list):
+            return "read failed"
+        return "published" if await self.publish(records, start) else "nothing new"
+
+
+def replace_plan_keep_gap(plan: Plan) -> Plan:
+    """Drop every owed read but remember when the last request was sent."""
+    return Plan(last_read=plan.last_read, not_before=plan.not_before)
