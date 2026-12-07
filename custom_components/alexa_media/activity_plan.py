@@ -42,9 +42,15 @@ def begin_read(plan: Plan, at: int) -> Plan:
     return replace(plan, last_read=at, in_flight=at)
 
 
-def read_succeeded(plan: Plan) -> Plan:
-    """The read in progress returned. It serves the times due when it was sent."""
-    sent = plan.in_flight
+def read_succeeded(plan: Plan, slack: int = 0) -> Plan:
+    """The read in progress returned. It serves the times due when it was sent.
+
+    `slack` lets it also serve times that fell due just after. An Echo sends
+    its equalizer and volume pushes a few milliseconds apart: without slack
+    the second hint's times are each missed by that margin and cost a read
+    of their own.
+    """
+    sent = plan.in_flight + slack
     return replace(plan, due=tuple(t for t in plan.due if t > sent), in_flight=None)
 
 

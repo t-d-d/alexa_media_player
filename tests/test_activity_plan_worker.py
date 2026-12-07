@@ -50,6 +50,7 @@ def runtime(monkeypatch):
     monkeypatch.setattr(activity, "LAST_CALLED_DEBOUNCE_S", 0)
     monkeypatch.setattr(activity, "LAST_CALLED_RETRY_DELAY_S", STEP)
     monkeypatch.setattr(activity, "LAST_CALLED_CONN_BACKOFF_S", STEP)
+    monkeypatch.setattr(activity, "_READ_SLACK_MS", 8)
 
     async def publish(records, start):
         return await publish_activity(hass, account, login, records, start, {ECHO, SONOS})
@@ -74,6 +75,15 @@ async def test_a_hit_does_not_end_the_curve(runtime):
     assert voice(runtime) == ["first"]
     assert runtime.history.await_count == 4
     assert runtime.worker.pending is None and not runtime.worker.plan.due
+
+
+async def test_an_equalizer_and_volume_pair_costs_one_curve(runtime):
+    """Two hints a few milliseconds apart, as an Echo sends them."""
+    runtime.worker.hint(NOW)
+    await asyncio.sleep(0.005)
+    runtime.worker.hint(NOW + 5)
+    await runtime.worker.task
+    assert runtime.history.await_count == 4
 
 
 async def test_two_requests_in_one_burst_are_both_found(runtime):

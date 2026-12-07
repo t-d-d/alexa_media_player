@@ -41,6 +41,9 @@ _MISSING = object()
 # on one household, a record became readable up to 10.4 s after its push, so the
 # third read at 11.5 s has little margin.
 _LATE_READ_FACTOR = 4
+# A read also serves times that fall due this soon after it was sent, so that
+# an equalizer and volume pair from one device share their reads.
+_READ_SLACK_MS = 1000
 
 
 def read_offsets_ms() -> tuple[int, ...]:
@@ -267,7 +270,7 @@ class ActivityWorker:
                     outcome = "exception"
                 if outcome in ("published", "nothing new"):
                     self.failures = 0
-                    self.plan = read_succeeded(self.plan)
+                    self.plan = read_succeeded(self.plan, _READ_SLACK_MS)
                 elif outcome == "read failed":
                     self.failures += 1
                     cooldown = self.account.get("activity_backoff_until", 0)
