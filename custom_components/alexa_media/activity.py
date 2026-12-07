@@ -230,6 +230,7 @@ class ActivityWorker:
             self.newest,
         )
         self.plan = add_hint(self.plan, _now_ms(), read_offsets_ms())
+        self._note("hint", why=reason)
         self.wake.set()
         if self.task is None or self.task.done():
             _LOGGER.debug("%s: Scheduling activity worker", self.email)
@@ -279,6 +280,7 @@ class ActivityWorker:
                     # No session, no login, or too many failures: drop what is owed.
                     self.plan = replace_plan_keep_gap(self.plan)
                     self.failures = 0
+                self._note("worker_read", outcome=outcome, owed=len(self.plan.due))
                 _LOGGER.debug(
                     "%s: Activity read after %d hints (%s), %d reads still owed",
                     self.email,
@@ -295,6 +297,12 @@ class ActivityWorker:
             raise
         finally:
             _LOGGER.debug("%s: Activity worker stopped", self.email)
+
+    def _note(self, event: str, **fields) -> None:
+        """Local measurement only."""
+        measure = self.account.get("last_called_measure")
+        if measure is not None:
+            measure.note(event, **fields)
 
     async def read(self, start: int) -> str:
         """Make one history read and publish what is new."""
