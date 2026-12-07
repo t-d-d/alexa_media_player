@@ -50,7 +50,7 @@ def runtime(monkeypatch):
     monkeypatch.setattr(activity, "LAST_CALLED_DEBOUNCE_S", 0)
     monkeypatch.setattr(activity, "LAST_CALLED_RETRY_DELAY_S", STEP)
     monkeypatch.setattr(activity, "LAST_CALLED_CONN_BACKOFF_S", STEP)
-    monkeypatch.setattr(activity, "_READ_SLACK_MS", 8)
+    monkeypatch.setattr(activity, "_MERGE_MS", 8)
 
     async def publish(records, start):
         return await publish_activity(hass, account, login, records, start, {ECHO, SONOS})

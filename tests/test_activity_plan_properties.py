@@ -296,3 +296,36 @@ def test_on_a_good_day_delay_is_one_gap_plus_one_read(sigs, gap, took):
     longest = max(took, default=0)
     for t in asked(sigs):
         assert min(sent for sent, _, _ in reads if sent >= t) <= t + max(gap, longest)
+
+
+merges = st.integers(0, 5_000)
+
+
+@settings(max_examples=2000, deadline=None)
+@given(signals, gaps, merges)
+def test_merging_moves_a_read_by_no_more_than_the_merge_window(sigs, gap, merge):
+    """Every time asked for gets a read no earlier than `merge` before it."""
+    plan, reads, i = Plan(), [], 0
+    sigs = sorted(sigs)
+    while True:
+        read_at = next_read(plan, gap)
+        signal_at = sigs[i][0] if i < len(sigs) else None
+        if read_at is None and signal_at is None:
+            break
+        if signal_at is not None and (read_at is None or signal_at <= read_at):
+            plan = add_signal(plan, signal_at, sigs[i][1], merge)
+            i += 1
+        else:
+            reads.append(read_at)
+            plan = record_read(plan, read_at)
+    assert all(b - a >= gap for a, b in zip(reads, reads[1:]))
+    for t in sorted({s + o for s, c in sigs for o in c}):
+        assert any(t - merge <= r <= t + merge + gap for r in reads)
+
+
+@given(signals, merges)
+def test_no_two_owed_times_from_one_hint_burst_sit_inside_the_merge_window(sigs, merge):
+    plan = Plan()
+    for t, curve in sorted(sigs):
+        plan = add_signal(plan, t, curve, merge)
+    assert all(b - a > merge for a, b in zip(plan.due, plan.due[1:]))
