@@ -1,7 +1,8 @@
 """When to read Alexa's voice history. Pure functions: no I/O, no clock.
 
 A hint asks for reads at fixed offsets from the moment it arrives. The plan is
-the set of read times still owed. A read serves every time that was due when
+the set of read times still owed. Times that fall close together are merged
+as they are added. A read serves every time that was due when
 it was sent. Nothing a read returns removes a time, so every hint's last read
 always happens, and a record that turns up late is still found.
 
@@ -21,10 +22,19 @@ class Plan:
     in_flight: int | None = None  # when the request now in progress was sent
 
 
-def add_hint(plan: Plan, now: int, offsets: tuple[int, ...]) -> Plan:
-    """Add one read time per offset."""
-    times = {now + offset for offset in offsets}
-    return replace(plan, due=tuple(sorted(set(plan.due) | times)))
+def add_hint(plan: Plan, now: int, offsets: tuple[int, ...], merge: int = 0) -> Plan:
+    """Add one read time per offset.
+
+    A time within `merge` of one already owed is not added: the read already
+    planned serves both. An Echo sends its equalizer and volume pushes a few
+    milliseconds apart, and two devices that hear one request push within a
+    second. Without merging, each such hint costs reads of its own.
+    """
+    due = list(plan.due)
+    for time in sorted(now + offset for offset in offsets):
+        if not any(abs(time - owed) <= merge for owed in due):
+            due.append(time)
+    return replace(plan, due=tuple(sorted(set(due))))
 
 
 def next_read(plan: Plan, min_gap: int) -> int | None:
@@ -42,15 +52,9 @@ def begin_read(plan: Plan, at: int) -> Plan:
     return replace(plan, last_read=at, in_flight=at)
 
 
-def read_succeeded(plan: Plan, slack: int = 0) -> Plan:
-    """The read in progress returned. It serves the times due when it was sent.
-
-    `slack` lets it also serve times that fell due just after. An Echo sends
-    its equalizer and volume pushes a few milliseconds apart: without slack
-    the second hint's times are each missed by that margin and cost a read
-    of their own.
-    """
-    sent = plan.in_flight + slack
+def read_succeeded(plan: Plan) -> Plan:
+    """The read in progress returned. It serves the times due when it was sent."""
+    sent = plan.in_flight
     return replace(plan, due=tuple(t for t in plan.due if t > sent), in_flight=None)
 
 
