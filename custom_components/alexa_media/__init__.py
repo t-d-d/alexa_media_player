@@ -102,6 +102,7 @@ from .const import (
 from .coordinator import AlexaMediaCoordinator
 from .display import _DISPLAY_PENDING, _DISPLAY_RELOAD_BUDGET, _DISPLAY_RELOGIN_REPORTED
 from .exceptions import TimeoutException
+from .last_called_measure import LastCalledMeasure
 from .helpers import (
     _catch_login_errors,
     _existing_serials,
@@ -373,6 +374,15 @@ async def async_setup(hass, config):
 
         async def _service_update_last_called(login_obj):
             """Update last_called for the account behind a login object."""
+            # Local measurement only.
+            _measure = (
+                hass.data.get(DATA_ALEXAMEDIA, {})
+                .get("accounts", {})
+                .get(login_obj.email, {})
+                .get("last_called_measure")
+            )
+            if _measure is not None:
+                _measure.service()
             await refresh_last_called(hass, login_obj, login_obj.email, force=True)
 
         def _service_schedule_notifications_refresh(
@@ -1909,6 +1919,11 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 else:
                     serial = None
 
+                # Local measurement only.
+                _measure = account_data.get("last_called_measure")
+                if _measure is not None:
+                    _measure.push(command, serial, json_payload)
+
                 if command in (
                     "PUSH_AUDIO_PLAYER_STATE",
                     "PUSH_MEDIA_CHANGE",
@@ -2284,6 +2299,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     activity = ActivityWorker.for_account(
         hass, account_data, login_obj, process_activity
     )
+    # Local measurement only.
+    if "last_called_measure" not in account_data:
+        account_data["last_called_measure"] = LastCalledMeasure(hass, account_data)
 
     _t = time.monotonic()
     http2_enabled = account_data["http2"] = await http2_connect()

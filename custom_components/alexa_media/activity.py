@@ -236,7 +236,11 @@ class ActivityWorker:
             return
         if not isinstance(customer, str) or not customer:
             _LOGGER.debug("%s: Activity hint rejected: missing profile", self.email)
+            self._note("hint_rejected", why="missing profile", serial=serial)
             return
+        self._note(
+            "hint", why=reason, serial=serial, new=(serial, customer) not in self.pending
+        )
         self.pending.setdefault((serial, customer), int(time.time() * 1000))
         _LOGGER.debug(
             "%s: Activity hint accepted (%s): pending=%d oldest_ms=%d newest_ms=%d",
@@ -250,6 +254,12 @@ class ActivityWorker:
             self.task = self.hass.async_create_background_task(
                 self.run(), f"alexa_media.activity.{self.email}"
             )
+
+    def _note(self, event: str, **fields) -> None:
+        """Local measurement only."""
+        measure = self.account.get("last_called_measure")
+        if measure is not None:
+            measure.note(event, **fields)
 
     def match(self, records, unresolved):
         """Select eligible records and retire only the entries they match."""
@@ -321,6 +331,7 @@ class ActivityWorker:
                         type(error).__name__,
                     )
                     outcome = "exception"
+                self._note("burst", outcome=outcome, dropped=len(unresolved))
                 _LOGGER.debug(
                     "%s: Activity burst finished (%s): retired %d unresolved, "
                     "preserved %d pending",
@@ -388,9 +399,16 @@ class ActivityWorker:
                 self.email,
                 len(records) if isinstance(records, list) else "unavailable",
             )
-            if isinstance(records, list) and (
-                matched := self.match(records, unresolved)
-            ):
+            matched = self.match(records, unresolved) if isinstance(records, list) else []
+            self._note(
+                "worker_read",
+                attempt=attempt + 1,
+                ok=isinstance(records, list),
+                matched=len(matched),
+                unresolved=len(unresolved),
+                waiting=len(self.pending),
+            )
+            if matched:
                 await self.publish(matched)
                 self.next_probe = time.monotonic() + LAST_CALLED_SUCCESS_PACE_S
                 if not unresolved:
